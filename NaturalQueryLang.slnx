@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/src/DomainServices/">
+    <Project Path="src/DomainServices/Ordering.Service/Ordering.Service.csproj" />
+  </Folder>
+  <Folder Name="/src/Ordering/">
+    <Project Path="src/Ordering/Ordering.Domain/Ordering.Domain.csproj" />
+    <Project Path="src/Ordering/Ordering.Service/Ordering.Service.csproj" />
+  </Folder>
+</Solution>
