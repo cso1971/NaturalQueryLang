@@ -1,0 +1,284 @@
+services:
+  ollama:
+    image: ollama/ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    # GPU is optional - uncomment if you have GPU support
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: [gpu]
+
+  ollama-init:
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Awaiting ollama..."
+        sleep 20
+        echo "Check if llama3.2 is pulled..."
+        if ! ollama list | grep -q "llama3.2"; then
+          echo "Upload llama3.2 Model..."
+          ollama pull llama3.2
+          echo "llama3.2 successfully pulled!"
+        else
+          echo "llama3.2 already pulled, skip download."
+        fi
+        echo "Check if nomic-embed-text is pulled..."
+        if ! ollama list | grep -q "nomic-embed-text"; then
+          echo "Pulling nomic-embed-text (some minutes)..."
+          ollama pull nomic-embed-text
+          if [ $? -eq 0 ]; then
+            echo "✓ nomic-embed-text successfully pulled!"
+          else
+            echo "✗ Error during nomic-embed-text download"
+            exit 1
+          fi
+        else
+          echo "✓ nomic-embed-text already pulled, skip download."
+        fi
+        echo ""
+        echo "=== Summary ==="
+        ollama list
+        echo ""
+        echo "✓ Setup completed: all the models are ready!"
+
+  qdrant:
+    image: qdrant/qdrant
+    ports:
+      - "6333:6333"  # HTTP REST API
+      - "6334:6334"  # gRPC
+    volumes:
+      - qdrant:/qdrant/storage
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"   # AMQP port
+      - "15672:15672" # Management UI
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq
+    environment:
+      - RABBITMQ_DEFAULT_USER=guest
+      - RABBITMQ_DEFAULT_PASS=guest
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # Jaeger - Distributed Tracing
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: jaeger
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "14268:14268"  # Jaeger collector HTTP
+      - "6831:6831/udp"  # Jaeger agent UDP
+      - "6832:6832/udp"  # Jaeger agent UDP
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:16686"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Traefik - Reverse Proxy and Load Balancer
+  traefik:
+    image: traefik:v3.0
+    container_name: traefik
+    command:
+      - "--api.insecure=true"
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--log.level=INFO"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8080:8080"  # Traefik Dashboard
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - rabbitmq
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.traefik.rule=Host(`traefik.localhost`)"
+      - "traefik.http.routers.traefik.entrypoints=web"
+
+  # UI Angular 21
+  ui-angular:
+    build:
+      context: ./src/UI
+      dockerfile: Dockerfile
+    container_name: ui-angular
+    ports:
+      - "4200:4200"
+    environment:
+      - NODE_ENV=development
+    volumes:
+      - ./src/UI:/app
+      - /app/node_modules
+    depends_on:
+      - traefik
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ui.rule=Host(`ui.localhost`)"
+      - "traefik.http.routers.ui.entrypoints=web"
+      - "traefik.http.services.ui.loadbalancer.server.port=4200"
+
+  # Http REST API .NET 10
+  api-rest:
+    build:
+      context: ./src/Api
+      dockerfile: Dockerfile
+    container_name: api-rest
+    ports:
+      - "5000:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:8080
+      - RabbitMQ__Host=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__Username=guest
+      - RabbitMQ__Password=guest
+      - Jaeger__AgentHost=jaeger
+      - Jaeger__AgentPort=6831
+    depends_on:
+      - rabbitmq
+      - jaeger
+      - traefik
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.api.rule=Host(`api.localhost`)"
+      - "traefik.http.routers.api.entrypoints=web"
+      - "traefik.http.services.api.loadbalancer.server.port=8080"
+
+  # Ordering.Loader .Net 10
+  ordering-loader:
+    build:
+      context: ./src/Ordering/Ordering.Loader
+      dockerfile: Dockerfile
+    container_name: ordering-loader
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - RabbitMQ__Host=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__Username=guest
+      - RabbitMQ__Password=guest
+      - Jaeger__AgentHost=jaeger
+      - Jaeger__AgentPort=6831
+    depends_on:
+      - rabbitmq
+      - jaeger
+
+  # AI Domain RabbitMQ consumers and Query (Invoicing, Ordering) .Net 10
+  ai-domain:
+    build:
+      context: ./src/AiQuery
+      dockerfile: Dockerfile
+    container_name: ai-domain
+    ports:
+      - "5001:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:8080
+      - RabbitMQ__Host=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__Username=guest
+      - RabbitMQ__Password=guest
+      - Ollama__Host=ollama
+      - Ollama__Port=11434
+      - Qdrant__Host=qdrant
+      - Qdrant__Port=6333
+      - Jaeger__AgentHost=jaeger
+      - Jaeger__AgentPort=6831
+    depends_on:
+      - rabbitmq
+      - ollama
+      - qdrant
+      - jaeger
+      - traefik
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ai.rule=Host(`ai.localhost`)"
+      - "traefik.http.routers.ai.entrypoints=web"
+      - "traefik.http.services.ai.loadbalancer.server.port=8080"
+
+  # Domain Services (Invoicing, Ordering) .Net 10
+  invoicing-service:
+    build:
+      context: ./src/Invoicing/Invoicing.Service
+      dockerfile: Dockerfile
+    container_name: invoicing-service
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - RabbitMQ__Host=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__Username=guest
+      - RabbitMQ__Password=guest
+      - Jaeger__AgentHost=jaeger
+      - Jaeger__AgentPort=6831
+    depends_on:
+      - rabbitmq
+      - jaeger
+
+  ordering-service:
+    build:
+      context: ./src/Ordering/Ordering.Service
+      dockerfile: Dockerfile
+    container_name: ordering-service
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - RabbitMQ__Host=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__Username=guest
+      - RabbitMQ__Password=guest
+      - Jaeger__AgentHost=jaeger
+      - Jaeger__AgentPort=6831
+    depends_on:
+      - rabbitmq
+      - jaeger
+
+  domain-ordering-service:
+    build:
+      context: .
+      dockerfile: src/DomainServices/Ordering.Service/Dockerfile
+    container_name: domain-ordering-service
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - RabbitMQ__Host=rabbitmq
+      - RabbitMQ__Port=5672
+      - RabbitMQ__Username=guest
+      - RabbitMQ__Password=guest
+      - Jaeger__AgentHost=jaeger
+      - Jaeger__AgentPort=6831
+      - Jaeger__ServiceName=Ordering.Service
+    depends_on:
+      - rabbitmq
+      - jaeger
+
+volumes:
+  ollama:
+  qdrant:
+  rabbitmq:
